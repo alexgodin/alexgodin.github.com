@@ -72,6 +72,7 @@
   .entry.line .nm{font-weight:600;}
   .entry.line .day{font-weight:600;color:var(--accent);}
   .entry.line .sp{font-style:italic;color:var(--muted);}
+  .entry.line .who{font-size:14px;font-style:italic;color:#9a9186;}
   /* sick: name + referral, inline */
   .entry .nm{font-size:22px;font-weight:600;line-height:1.25;}
   .entry .sp2{font-size:16px;font-style:italic;font-weight:400;color:var(--muted);}
@@ -98,6 +99,9 @@
   .entry.checkin .nm{font-size:12px;font-weight:600;}
   .entry.checkin .sp2{font-size:10px;}
   .entry.checkin .ref-inline{font-size:10px;}
+  /* Sun/Mon/Wed service positions: leads the printout, then a page break */
+  .positions-sheet .pos{break-inside:avoid;padding:5px 0;border-bottom:1px solid #ece6db;font-size:22px;line-height:1.25;}
+  .positions-sheet .pos .role{font-weight:600;color:var(--accent);}
   @media screen and (max-width:720px){
     body{font-size:19px;} .sheet{padding:26px 20px 36px;}
     header.doc h1{font-size:27px;}
@@ -109,7 +113,8 @@
     body{background:#fff;font-size:13pt;line-height:1.2;}
     .toolbar{display:none;}
     .sheet{max-width:none;margin:0;padding:0;box-shadow:none;border-radius:0;}
-    .report-sheet{page-break-after:always;break-after:page;}
+    .report-sheet,.positions-sheet{page-break-after:always;break-after:page;}
+    .positions-sheet .pos{font-size:14pt;padding:4px 0;}
     .blank-page{display:block;height:1px;page-break-after:always;break-after:page;}
     .fill-blank{display:block;break-inside:avoid;margin-top:2px;
       background-image:repeating-linear-gradient(to bottom,transparent 0,transparent 21px,#ece6db 21px,#ece6db 22px);}
@@ -124,6 +129,7 @@
     .entry.line{font-size:13pt;line-height:1.18;} .entry .nm{font-size:13pt;}
     .entry .sp2,.entry.sick .ref-inline{font-size:11pt;}
     .entry.line .day{color:#000;}
+    .entry.line .who{font-size:10pt;color:#777;}
     .sick-summary{font-size:13pt;}
     .grid3 .col{width:calc((100% - 36px)/3);margin-right:18px;}
     .checkin-group .contact-name{color:#000 !important;}
@@ -138,6 +144,7 @@
   <label class="toggle"><input type="checkbox" id="skipSick"> Skip the sick list</label>
   <button class="print" onclick="window.print()">Print</button>
 </div>
+<div id="positionsSheet"></div>
 <div id="reportSheet"></div>
 <div class="sheet">
   <header class="doc">
@@ -153,6 +160,8 @@
    Columns are read BY HEADER NAME (order doesn't matter):
      Recently Deceased tab: Name | Spelling | Date | Pronouns  (+ any others)
      Sick tab:              Name | Spelling | Added | Referred By | Relationship | Last contacted | Contact Not Needed
+   Service Positions tab (read by name): Day | Position | Name — one row per
+   position; shown, with a page break after, on the Sun/Mon/Wed it matches.
    Pronouns holds his / her / their (used for "...the Nth day of ___ passing").
    Last contacted (blank if never) drives the front-page check-in report.
    Contact Not Needed: any non-blank value excludes the person from that report entirely.
@@ -173,7 +182,7 @@ function esc(s){ return (s||"").replace(/[&<>]/g,m=>({"&":"&amp;","<":"&lt;",">"
 /* Load a tab via gviz JSONP (a <script> include, so it is NOT subject to the
    CORS restriction that blocks the plain CSV endpoint). Works with a sheet
    shared "Anyone with the link - Viewer"; no "Publish to web" needed. */
-function jsonp(gid, cbName){
+function jsonp(gid, cbName, sheetName){
   return new Promise((resolve,reject)=>{
     const s=document.createElement("script");
     let done=false;
@@ -184,6 +193,7 @@ function jsonp(gid, cbName){
     let u="https://docs.google.com/spreadsheets/d/"+SHEET_ID+
           "/gviz/tq?headers=1&tqx=out:json;responseHandler:"+cbName;
     if(gid) u+="&gid="+gid;
+    else if(sheetName) u+="&sheet="+encodeURIComponent(sheetName);
     s.src=u;
     document.head.appendChild(s);
   });
@@ -255,14 +265,16 @@ function deceasedHTML(o, ref){
   const d=parseDate(o.date);
   const sp = o.spelling ? ' <span class="sp">('+esc(o.spelling)+')</span>' : '';
   const pronoun = esc((o.pronoun||"their").trim().toLowerCase());
+  const rf = referral(o.member, o.rel);
+  const who = rf ? ' <span class="who">— '+rf+'</span>' : '';
   if(d){
     const n=daysOfPassing(d, ref);
     if(n>=DROP_AFTER_DAYS) return "";                 // 50+ days: no longer shown
     return '<div class="entry line"><span class="nm">'+esc(o.name)+'</span>'+sp+
-           ' on this the <span class="day">'+ordinal(n)+'</span> day of '+pronoun+' passing</div>';
+           ' on this the <span class="day">'+ordinal(n)+'</span> day of '+pronoun+' passing'+who+'</div>';
   }
   /* no date: show the name without a day count */
-  return '<div class="entry line"><span class="nm">'+esc(o.name)+'</span>'+sp+'</div>';
+  return '<div class="entry line"><span class="nm">'+esc(o.name)+'</span>'+sp+who+'</div>';
 }
 
 /* Sick: name + who referred them, on one line.
@@ -280,6 +292,28 @@ function sickHTML(o){
   return {html, weight};
 }
 
+const POSITION_DAYS = {0:"Sunday",1:"Monday",3:"Wednesday"};
+function positionsRows(resp){
+  const t=resp && resp.table; if(!t) return [];
+  return (t.rows||[]).map(r=>{
+    const c=(r.c||[]).map(x=>x ? ((x.v!=null?x.v:"")+"").trim() : "");
+    return {day:c[0]||"", role:c[1]||"", name:c[2]||""};
+  }).filter(x=>x.day && x.role);
+}
+function positionsHTML(rows, ref){
+  const day=POSITION_DAYS[ref.getDay()];
+  if(!day) return "";
+  const todays=rows.filter(r=>r.day.toLowerCase()===day.toLowerCase());
+  if(!todays.length) return "";
+  const entries=todays.map(r=>({
+    html:'<div class="pos"><span class="role">'+esc(r.role)+':</span> '+esc(r.name)+'</div>',
+    weight:1
+  }));
+  return '<div class="sheet positions-sheet"><header class="doc">'
+    + '<img class="logo" src="nyzc-logo.png" alt="New York Zen Center">'
+    + '<h1>'+day+' Service Positions</h1></header>'
+    + '<div class="grid2">'+splitCols(entries,2)+'</div></div>';
+}
 const SICK_SUMMARY = "And for those who are living with illness, including all sangha members, friends, and family members.";
 
 /* Front-page check-in report: sick-list entries with no "Last contacted"
@@ -390,11 +424,12 @@ function setAsOf(ref){
   document.getElementById("asof").textContent =
     "As of "+ref.toLocaleDateString(undefined,{weekday:"long",year:"numeric",month:"long",day:"numeric"});
 }
-let DECEASED_DATA=[], SICK_DATA=[];
+let DECEASED_DATA=[], SICK_DATA=[], POSITIONS_DATA=[];
 function renderAll(){
   const ref=getRefDate();
   setAsOf(ref);
   render(DECEASED_DATA, SICK_DATA, ref);
+  document.getElementById("positionsSheet").innerHTML = positionsHTML(POSITIONS_DATA, ref);
   document.getElementById("reportSheet").innerHTML = reportHTML(SICK_DATA, ref);
 }
 async function load(){
@@ -405,11 +440,15 @@ async function load(){
     const [decResp, sickResp] = await Promise.all([ jsonp(DECEASED_GID,"__cbDeceased"), jsonp(SICK_GID,"__cbSick") ]);
     DECEASED_DATA = tableToObjects(decResp);
     SICK_DATA     = tableToObjects(sickResp);
+    /* optional tab: a failure here must not take down the rest of the page */
+    try{ POSITIONS_DATA = positionsRows(await jsonp(null,"__cbPositions","Service Positions")); }
+    catch(e){ POSITIONS_DATA=[]; }
     renderAll();
     status.textContent="Live from Google Sheets";
   }catch(err){
     document.getElementById("content").innerHTML="";   // no fallback: show nothing on failure
     document.getElementById("reportSheet").innerHTML="";
+    document.getElementById("positionsSheet").innerHTML="";
     status.textContent="Couldn't reach the sheet. ("+err.message+")";
   }
 }
